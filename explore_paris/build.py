@@ -4,8 +4,10 @@ named by `voie` (official names). Run:  uv run --with shapely python build.py
 
 Streets = same-name segments, planarised together (planarize): every 2D crossing is a junction, whatever the
 level, so a tunnel meets the streets above it (lenient: more reachable streets, never fewer). Dropped: coded
-voies ("Voie AB/12"), the périphérique, motorways and their interchanges. Some boulevards list a segment twice
-(once per side): kept once.
+voies ("Voie AB/12"), road tunnels' unofficial names ("Souterrain X"), the périphérique, motorways and their
+interchanges, the Forum des Halles' underground malls, and segments tagged with the wrong voie (WRONG_VOIE).
+Some boulevards list a segment twice (once per side): kept once. Dead ends stopping a few metres short of another
+street (source gaps, often around small squares) are extended to it.
 Blocks = planar faces of the GROUND-level streets plus the city border. The border bounds blocks but is never
 required to reveal them, so the strip between the outermost streets and the city limit is revealable.
 Area polygons (arr/rive/quartier) are carried over from the current paris.js, and the lore files'
@@ -15,7 +17,8 @@ import shapely
 
 OUT = "paris.js"
 API = "https://opendata.paris.fr/api/explore/v2.1/catalog/datasets/%s/exports/geojson"
-SKIP = re.compile(r"\b\w{1,3}/\d+\b|^Boulevard Périphérique|^Autoroute|^Echangeur")
+SKIP = re.compile(r"\b\w{1,3}/\d+\b|^Souterrain |^Boulevard Périphérique|^Autoroute|^Echangeur")
+WRONG_VOIE = {750598353}   # troncon_voie ids: Boulevard Pereire across Place de Wagram, tagged "Rue du Père Corentin"
 LAT0 = math.radians(48.86); COSLAT = math.cos(LAT0)
 
 def pt_in_ring(lat, lon, ring):
@@ -215,40 +218,57 @@ def main():
     troncons += [{"properties": {"n_sq_vo": k, "c_niveau": 0}, "geometry": {"coordinates": cs}} for k, f in voies.items()
                  if k not in used and f["geometry"] and f["properties"]["c_coinsee"] == 75056
                  for cs in ([f["geometry"]["coordinates"]] if f["geometry"]["type"] == "LineString" else f["geometry"]["coordinates"])]
+    forum = shapely.Point(2.3468, 48.8620).buffer(.002)   # the Forum des Halles' underground malls have street names
     raw, coord0, seen = [], {}, set()
     for f in troncons:
         p, g = f["properties"], f["geometry"]
         nm = tidy(voies[p["n_sq_vo"]]["properties"]["l_longmin"] or "") if p["n_sq_vo"] in voies else None
-        if not g or not nm or SKIP.search(nm): continue
+        if not g or not nm or SKIP.search(nm) or p.get("n_sq_tv") in WRONG_VOIE: continue
+        if (p["c_niveau"] or 0) < 0 and forum.contains(shapely.Point(g["coordinates"][0])): continue
         cs = g["coordinates"]; side = (nm, frozenset([tuple(cs[0]), tuple(cs[-1])]))
         if side in seen: continue
         seen.add(side); ids = []
         for lon, lat in cs: coord0[len(coord0)] = (lat, lon); ids.append(len(coord0) - 1)
         raw.append(((nm, p["c_niveau"] or 0), ids))   # level rides along in the name through planarize
 
+    LINK_M, STUB_M, K = 40, 12, COSLAT * 111320          # metres; metres per degree of longitude
+    xy0 = lambda n: (coord0[n][1] * K, coord0[n][0] * 111320)
+    def extend(nm, lv, v, line):                  # stub from v onto line, 0.5 m past it unless it lands on a vertex, so it gets noded
+        b = shapely.shortest_line(v, line).coords[1]; d = v.distance(line)
+        if not (shapely.get_coordinates(line) == b).all(1).any(): b = (b[0] + (b[0] - v.x) / d * .5, b[1] + (b[1] - v.y) / d * .5)
+        for x, y in ((v.x, v.y), b): coord0[len(coord0)] = (y / 111320, x / K)
+        raw.append(((nm, lv), [len(coord0) - 2, len(coord0) - 1]))
+
+    # the source often stops a street a few metres short of the one it meets (e.g. around small squares):
+    # extend each dead end to the nearest other street within STUB_M
+    lines = [shapely.LineString([xy0(n) for n in ids]) for _, ids in raw]
+    tree = shapely.STRtree(lines)
+    for k, ((nm, lv), _) in enumerate(raw[:len(lines)]):
+        for v in map(shapely.Point, (lines[k].coords[0], lines[k].coords[-1])):
+            near = [(lines[j].distance(v), j) for j in tree.query(v, predicate="dwithin", distance=STUB_M) if j != k]
+            other = [(d, j) for d, j in near if raw[j][0][0] != nm]
+            if other and min(near)[0] >= 1: extend(nm, lv, v, lines[min(other)[1]])
+    print(f"extended {len(raw) - len(lines)} dead ends", file=sys.stderr)
+
     # a few streets stop short of the network (an impasse ending before the street axis, or reached only
     # through a coded voie): extend each such island to the nearest network street if within LINK_M
-    LINK_M, K = 40, COSLAT * 111320          # metres; metres per degree of longitude
     for rnd in range(5):
         ways, coord, links = planarize(raw, coord0)
         edges, inter, net, big = network(ways, coord, links)
         if rnd == 4: break
         xy = lambda n: (coord[n][1] * K, coord[n][0] * 111320)
         rawgeo = collections.defaultdict(list)       # planarize re-nodes the RAW lines, so aim at those
-        for (nm, _), ids in raw: rawgeo[nm].append([(coord0[n][1] * K, coord0[n][0] * 111320) for n in ids])
+        for (nm, _), ids in raw: rawgeo[nm].append([xy0(n) for n in ids])
         main_ = sorted({e["n"] for e, c in zip(edges, net) if c == big})
         tree = shapely.STRtree([shapely.MultiLineString(rawgeo[nm]) for nm in main_])
         linked = 0
-        for c in set(net) - {big}:                   # from an island vertex, overshoot the street line by 0.5 m so it gets noded
+        for c in set(net) - {big}:                   # from the island vertex nearest the network
             near = [(tree.geometries[j].distance(v), v, j, e) for e, x in zip(edges, net) if x == c
                     for v in {shapely.Point(xy(n)) for _, nds in e["ways"] for n in nds}
                     for j in tree.query(v, predicate="dwithin", distance=LINK_M) if main_[j] != e["n"]]
             if not near: continue
-            d, v, j, e = min(near, key=lambda t: t[0])
-            b = shapely.shortest_line(v, tree.geometries[j]).coords[1]
-            b = (b[0] + (b[0] - v.x) / d * .5, b[1] + (b[1] - v.y) / d * .5)
-            for x, y in ((v.x, v.y), b): coord0[len(coord0)] = (y / 111320, x / K)
-            raw.append(((e["n"], 0), [len(coord0) - 2, len(coord0) - 1])); linked += 1
+            _, v, j, e = min(near, key=lambda t: t[0])
+            extend(e["n"], 0, v, tree.geometries[j]); linked += 1
         if not linked: break
         print(f"linked {linked} street islands to the network", file=sys.stderr)
     lost = sorted({e["n"] for e, c in zip(edges, net) if c != big})
