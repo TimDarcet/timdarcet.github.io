@@ -4,10 +4,11 @@ named by `voie` (official names). Run:  uv run --with shapely python build.py
 
 Streets = same-name segments, planarised together (planarize): every 2D crossing is a junction, whatever the
 level, so a tunnel meets the streets above it (lenient: more reachable streets, never fewer). Dropped: coded
-voies ("Voie AB/12"), road tunnels' unofficial names ("Souterrain X"), the périphérique, motorways and their
-interchanges, the Forum des Halles' underground malls, and segments tagged with the wrong voie (WRONG_VOIE).
+voies ("Voie AB/12"; renamed where they continue a named street), road tunnels' unofficial names ("Souterrain X"), the périphérique, motorways and their
+interchanges, the Forum des Halles' underground malls, voies outside the official nomenclature (park paths, station
+courtyards), private squares, hameaux and other gated estates (GATED), and segments tagged with the wrong voie (WRONG_VOIE).
 Some boulevards list a segment twice (once per side): kept once. Dead ends stopping a few metres short of another
-street (source gaps, often around small squares) are extended to it.
+street (source gaps, often around small squares) are extended to it, as are a few farther ones (JOIN).
 Blocks = planar faces of the GROUND-level streets plus the city border. The border bounds blocks but is never
 required to reveal them, so the strip between the outermost streets and the city limit is revealable.
 Area polygons (arr/rive/quartier) are carried over from the current paris.js, and the lore files'
@@ -17,7 +18,13 @@ import shapely
 
 OUT = "paris.js"
 API = "https://opendata.paris.fr/api/explore/v2.1/catalog/datasets/%s/exports/geojson"
-SKIP = re.compile(r"\b\w{1,3}/\d+\b|^Souterrain |^Boulevard Périphérique|^Autoroute|^Echangeur")
+CODE = r"\b\w{1,3}/\d+\b"                 # coded voie: "Voie AB/12"
+SKIP = re.compile(CODE + r"|^Souterrain |^Boulevard Périphérique|^Autoroute|^Echangeur")
+GATED = {"Allée de Bercy", "Allée des Orgues de Flandre", "Villa Curial", "Avenue de Montmorency", "Avenue des Tilleuls",
+         "Avenue des Sycomores", "Avenue des Peupliers", "Avenue du Square", "Avenue des Chalets", "Avenue de Boufflers",
+         "Grande avenue de la Villa de la Réunion", "Boulevard d'Auteuil"}   # private estates' roads besides squares and hameaux
+JOIN = {"Rue Maurice Genevoix": "Rue de la Chapelle", "Passerelle Jim Morrison": "Boulevard de la Bastille",   # dead ends the
+        "Place Mohamed Bouazizi en hommage au peuple tunisien et à sa révolution de janvier 2011": "Rue des Berges Hennequines"}   # source stops short
 WRONG_VOIE = {750598353}   # troncon_voie ids: Boulevard Pereire across Place de Wagram, tagged "Rue du Père Corentin"
 LAT0 = math.radians(48.86); COSLAT = math.cos(LAT0)
 
@@ -87,10 +94,10 @@ def build_faces(edges, nodes):
         faces.append({"e": es, "p": [[[round(la, 5), round(lo, 5)] for la, lo in r] for r in rings if len(r) >= 3], "m": round(poly.area)})
     return faces
 
-def planarize(ways, coord, connect_m=10.0):
+def planarize(ways, coord, connect_m=1.0):
     """Turn the raw street graph into a planar one: node the whole network (unary_union) so every
-    crossing/T-junction is split and shared, then give each pair of differently named streets passing
-    within connect_m metres without touching one shared junction. Returns (ways2, coord2) as
+    crossing/T-junction is split and shared, then give each pair of differently named streets the source
+    left a hair apart (< connect_m, unnoded float noise) one shared junction. Returns (ways2, coord2) as
     (name, [nodeid,...]) on synthetic integer ids."""
     from shapely.geometry import LineString
     from shapely.ops import unary_union
@@ -117,7 +124,7 @@ def planarize(ways, coord, connect_m=10.0):
     names = [nm for nm, nds in ways if len(nds) >= 2]
     pieces = node_name(lines, names)                              # planar pieces (name, [(x,y),...])
 
-    # connect differently named streets that pass within connect_m of each other but never touch (the
+    # connect differently named streets that come within connect_m of each other but never touch (the
     # source left them unnoded): ONE junction per name pair, between their closest points. Topological
     # only: both streets list it as a junction, but neither line is bent towards it.
     from shapely.ops import nearest_points
@@ -219,12 +226,35 @@ def main():
                  if k not in used and f["geometry"] and f["properties"]["c_coinsee"] == 75056
                  for cs in ([f["geometry"]["coordinates"]] if f["geometry"]["type"] == "LineString" else f["geometry"]["coordinates"])]
     forum = shapely.Point(2.3468, 48.8620).buffer(.002)   # the Forum des Halles' underground malls have street names
+    drop = {f["properties"]["n_sq_vo"] for f in troncons if f["geometry"] and (f["properties"]["c_niveau"] or 0) < 0
+            and forum.contains(shapely.Point(f["geometry"]["coordinates"][0]))}
+    drop |= {k for k, f in voies.items() for p in [f["properties"]] if p["b_off"] == "N"
+             or p["c_domoff"] == "V" and (p["c_desi"] in ("SQ", "HAM") or p["l_longmin"] in GATED)}
+    # a coded voie continuing a named street's dead end takes its name, segment by segment, while it goes on
+    # straight (turns < 50°) without meeting another street
+    name = lambda f: (voies[f["properties"]["n_sq_vo"]]["properties"]["l_longmin"] or "") if f["properties"]["n_sq_vo"] in voies else ""
+    heading = lambda a, b: math.atan2(b[1] - a[1], (b[0] - a[0]) * COSLAT)
+    segs = [(f, [(round(x, 7), round(y, 7)) for x, y in f["geometry"]["coordinates"]]) for f in troncons if f["geometry"]]
+    ends, uncoded = collections.defaultdict(list), collections.Counter()   # point -> (segment, coords from there); point -> uncoded segments
+    for f, cs in segs:
+        ends[cs[0]].append((f, cs)); ends[cs[-1]].append((f, cs[::-1]))
+        if not re.search(CODE, name(f)): uncoded.update(cs)
+    for f, cs in segs:
+        nm = name(f)
+        if not nm or SKIP.search(nm) or f["properties"]["n_sq_vo"] in drop: continue
+        for path in (cs, cs[::-1]):
+            c, h, others = path[-1], heading(path[-2], path[-1]), 1   # a dead end: no uncoded segment but this one
+            while uncoded[c] == others:
+                nxt = [(abs((heading(*p[:2]) - h + math.pi) % (2 * math.pi) - math.pi), id(g), g, p) for g, p in ends[c]
+                       if re.search(CODE, name(g)) and "renamed" not in g["properties"]]
+                if not nxt or min(nxt)[0] > math.radians(50): break
+                _, _, g, p = min(nxt); g["properties"]["renamed"] = nm; c, h, others = p[-1], heading(p[-2], p[-1]), 0
     raw, coord0, seen = [], {}, set()
     for f in troncons:
         p, g = f["properties"], f["geometry"]
-        nm = tidy(voies[p["n_sq_vo"]]["properties"]["l_longmin"] or "") if p["n_sq_vo"] in voies else None
+        nm = tidy(p.get("renamed") or voies[p["n_sq_vo"]]["properties"]["l_longmin"] or "") if p["n_sq_vo"] in voies else None
         if not g or not nm or SKIP.search(nm) or p.get("n_sq_tv") in WRONG_VOIE: continue
-        if (p["c_niveau"] or 0) < 0 and forum.contains(shapely.Point(g["coordinates"][0])): continue
+        if p["n_sq_vo"] in drop and not p.get("renamed"): continue
         cs = g["coordinates"]; side = (nm, frozenset([tuple(cs[0]), tuple(cs[-1])]))
         if side in seen: continue
         seen.add(side); ids = []
@@ -240,13 +270,13 @@ def main():
         raw.append(((nm, lv), [len(coord0) - 2, len(coord0) - 1]))
 
     # the source often stops a street a few metres short of the one it meets (e.g. around small squares):
-    # extend each dead end to the nearest other street within STUB_M
+    # extend each dead end to the nearest other street within STUB_M, or to its JOIN street
     lines = [shapely.LineString([xy0(n) for n in ids]) for _, ids in raw]
     tree = shapely.STRtree(lines)
     for k, ((nm, lv), _) in enumerate(raw[:len(lines)]):
         for v in map(shapely.Point, (lines[k].coords[0], lines[k].coords[-1])):
-            near = [(lines[j].distance(v), j) for j in tree.query(v, predicate="dwithin", distance=STUB_M) if j != k]
-            other = [(d, j) for d, j in near if raw[j][0][0] != nm]
+            near = [(lines[j].distance(v), j) for j in tree.query(v, predicate="dwithin", distance=50) if j != k]
+            other = [(d, j) for d, j in near if raw[j][0][0] != nm and (d < STUB_M or raw[j][0][0] == JOIN.get(nm))]
             if other and min(near)[0] >= 1: extend(nm, lv, v, lines[min(other)[1]])
     print(f"extended {len(raw) - len(lines)} dead ends", file=sys.stderr)
 
