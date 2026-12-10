@@ -1382,7 +1382,7 @@ function showLearning(ei){
     `<form id="learnForm"><input id="learnInput" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" `+
     `aria-label="${t("learnInput")}" placeholder="${t("learnInput")}"><button class="primary" id="learnTry">${t("learnTry")}</button></form>`+
     `<p class="learn-error" id="learnError"></p><button class="ghost" id="learnIdk">${t("learnIdk")}</button>`);
-  overlay.classList.add("learn");
+  overlay.classList.add("learn"); modalReturnFocus=document.getElementById("guess");   // back to guessing once done
   const form=document.getElementById("learnForm"), input=document.getElementById("learnInput"), idk=document.getElementById("learnIdk");
   form.onsubmit=e=>{
     e.preventDefault(); const q=core(input.value.trim());

@@ -4,28 +4,41 @@ named by `voie` (official names). Run:  uv run --with shapely python build.py
 
 Streets = same-name segments, planarised together (planarize): every 2D crossing is a junction, whatever the
 level, so a tunnel meets the streets above it (lenient: more reachable streets, never fewer). Dropped: coded
-voies ("Voie AB/12"; renamed where they continue a named street), road tunnels' unofficial names ("Souterrain X"), the périphérique, motorways and their
-interchanges, the Forum des Halles' underground malls, voies outside the official nomenclature (park paths, station
-courtyards), private squares, hameaux and other gated estates (GATED), and segments tagged with the wrong voie (WRONG_VOIE).
+voies ("Voie AB/12"; renamed where they continue a named street), road tunnels' unofficial names ("Souterrain X"),
+the périphérique, motorways and their interchanges, the Forum des Halles' underground malls, voies outside the
+official nomenclature (park paths, station courtyards), private squares, hameaux and other gated estates (GATED),
+and segments tagged with the wrong voie (TRONCON_NAME).
+Added from OpenStreetMap (OSM): the parts of border streets lying just outside the city limit, so missing from the
+city data (Avenue Daumesnil by Saint-Mandé, Chaussée de l'Étang, Boulevard Anatole France…), and the new streets
+north of the périphérique at Porte d'Aubervilliers (Rue Mies van der Rohe…).
 Some boulevards list a segment twice (once per side): kept once. Dead ends stopping a few metres short of another
 street (source gaps, often around small squares) are extended to it, as are a few farther ones (JOIN).
 Blocks = planar faces of the GROUND-level streets plus the city border. The border bounds blocks but is never
 required to reveal them, so the strip between the outermost streets and the city limit is revealable.
 Area polygons (arr/rive/quartier) are carried over from the current paris.js, and the lore files'
 nearest-street indices (plaques.js, sucettes.js) are recomputed for the new streets."""
-import json, math, os, re, sys, gzip, collections, urllib.request
+import json, math, os, re, sys, gzip, itertools, collections, unicodedata, urllib.request, xml.etree.ElementTree as ET
 import shapely
 
 OUT = "paris.js"
+OSM_API = "https://api.openstreetmap.org/api/0.6/map?bbox=%s,%s,%s,%s"
+OSM = {(2.409, 48.832, 2.424, 48.846): ["Avenue Daumesnil", "Chaussée de l'Étang"],   # streets the city data lacks:
+       (2.430, 48.814, 2.460, 48.821): ["Rue du Maréchal Leclerc"],                    # border streets just outside the
+       (2.222, 48.843, 2.258, 48.854): ["Boulevard Anatole France", "Boulevard d'Auteuil"],   # limit, and new streets
+       (2.370, 48.8995, 2.383, 48.9035): ["Rue de la Gare", "Rue Charlotte Perriand", "Rue Le Corbusier",
+                                          "Rue Frank Lloyd Wright", "Rue Mies van der Rohe", "Rue des Architectes",
+                                          "Rue Madeleine Vionnet"]}
 API = "https://opendata.paris.fr/api/explore/v2.1/catalog/datasets/%s/exports/geojson"
 CODE = r"\b\w{1,3}/\d+\b"                 # coded voie: "Voie AB/12"
 SKIP = re.compile(CODE + r"|^Souterrain |^Boulevard Périphérique|^Autoroute|^Echangeur")
 GATED = {"Allée de Bercy", "Allée des Orgues de Flandre", "Villa Curial", "Avenue de Montmorency", "Avenue des Tilleuls",
          "Avenue des Sycomores", "Avenue des Peupliers", "Avenue du Square", "Avenue des Chalets", "Avenue de Boufflers",
-         "Grande avenue de la Villa de la Réunion", "Boulevard d'Auteuil"}   # private estates' roads besides squares and hameaux
+         "Grande avenue de la Villa de la Réunion"}   # private estates' roads besides squares and hameaux
 JOIN = {"Rue Maurice Genevoix": "Rue de la Chapelle", "Passerelle Jim Morrison": "Boulevard de la Bastille",   # dead ends the
-        "Place Mohamed Bouazizi en hommage au peuple tunisien et à sa révolution de janvier 2011": "Rue des Berges Hennequines"}   # source stops short
-WRONG_VOIE = {750598353}   # troncon_voie ids: Boulevard Pereire across Place de Wagram, tagged "Rue du Père Corentin"
+        "Place Mohamed Bouazizi": "Rue des Berges Hennequines"}   # source stops short
+TRONCON_NAME = {750598353: "",   # troncon_voie ids named wrong ("" drops): Boulevard Pereire across Place de Wagram, not Rue du Père Corentin
+                750596033: "",   # Rue de la Haie Coq, built over (now Rue de la Gare)
+                750611014: "Place Fernand Forest", 750611083: "Place Fernand Forest"}   # not Rue Linois (no voie of its own)
 LAT0 = math.radians(48.86); COSLAT = math.cos(LAT0)
 
 def pt_in_ring(lat, lon, ring):
@@ -160,7 +173,7 @@ LOW = {"de", "du", "des", "la", "le", "les", "l", "d", "aux", "au", "à", "en", 
 def tidy(nm):                                     # official names, display fixes: "Servan-schreiber" -> "Servan-Schreiber",
     nm = re.sub(r"\s+\d+\s?ème$", "", nm)        # "Cour de Rome 8ème" -> "Cour de Rome" (disambiguating suffix)
     nm = re.sub(r"(?<=\w[-'’])([a-zà-ÿ])(\w*)", lambda m: m[0] if m[0].lower() in LOW else m[1].upper() + m[2], nm)
-    return nm.replace("révolution de janvi", "révolution de janvier 2011") if nm.endswith("de janvi") else nm   # truncated upstream
+    return nm.split(" en hommage au peuple tunisien")[0]   # "Place Mohamed Bouazizi en hommage au peuple tunisien et à sa révolution de janvi"
 
 def fetch(ds):                                    # cached raw export (the server gzips regardless)
     f = ds + "_raw.geojson"
@@ -168,6 +181,23 @@ def fetch(ds):                                    # cached raw export (the serve
         raw = urllib.request.urlopen(API % ds, timeout=300).read()
         open(f, "wb").write(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
     return json.load(open(f, encoding="utf-8"))["features"]
+
+def fetch_osm():                                  # cached: the OSM streets, {name: [way [[lat, lon], ...]]}
+    f = "osm_raw.json"
+    if not os.path.exists(f):
+        fold = lambda s: unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().casefold()
+        out = collections.defaultdict(list)
+        for box, names in OSM.items():
+            req = urllib.request.Request(OSM_API % box, headers={"User-Agent": "explore_paris build.py"})
+            r = ET.fromstring(urllib.request.urlopen(req, timeout=300).read())
+            nodes = {n.get("id"): [float(n.get("lat")), float(n.get("lon"))] for n in r.iter("node")}
+            for w in r.iter("way"):
+                t = {x.get("k"): x.get("v") for x in w.iter("tag")}
+                nm = next((n for n in names if fold(n) == fold(t.get("name", ""))), None)
+                if nm and t.get("highway") not in (None, "footway", "cycleway", "path", "steps") and t.get("access") not in ("private", "no"):
+                    out[nm].append([nodes[x.get("ref")] for x in w.iter("nd")])
+        json.dump(out, open(f, "w", encoding="utf-8"), ensure_ascii=False)
+    return json.load(open(f, encoding="utf-8"))
 
 def load_js(f):
     s = open(f, encoding="utf-8").read(); return json.loads(s[s.index("=") + 1:].strip().rstrip(";"))
@@ -218,6 +248,12 @@ def network(ways, coord, links):
     return edges, inter, net, collections.Counter(net).most_common(1)[0][0]
 
 def main():
+    old = load_js(OUT)
+    arr = list(zip(old["arr"], [max(rings, key=len) for rings in old["arrPoly"]]))
+    which_arr = lambda la, lo: next((k for k, (_, r) in enumerate(arr) if pt_in_ring(la, lo, r)), -1)
+    city = shapely.union_all([shapely.Polygon([(lo, la) for la, lo in r]).buffer(1e-5) for _, r in arr]).buffer(-1e-5)
+    city = shapely.union_all([shapely.Polygon(p.exterior) for p in shapely.get_parts(city)])   # fill slivers between arrondissements
+    border = [[[round(la, 5), round(lo, 5)] for lo, la in p.exterior.coords] for p in shapely.get_parts(city)]
     voies = {f["properties"]["n_sq_vo"]: f for f in fetch("voie")}
     troncons = fetch("troncon_voie")
     used = {f["properties"]["n_sq_vo"] for f in troncons}
@@ -253,7 +289,8 @@ def main():
     for f in troncons:
         p, g = f["properties"], f["geometry"]
         nm = tidy(p.get("renamed") or voies[p["n_sq_vo"]]["properties"]["l_longmin"] or "") if p["n_sq_vo"] in voies else None
-        if not g or not nm or SKIP.search(nm) or p.get("n_sq_tv") in WRONG_VOIE: continue
+        nm = TRONCON_NAME.get(p.get("n_sq_tv"), nm)
+        if not g or not nm or SKIP.search(nm): continue
         if p["n_sq_vo"] in drop and not p.get("renamed"): continue
         cs = g["coordinates"]; side = (nm, frozenset([tuple(cs[0]), tuple(cs[-1])]))
         if side in seen: continue
@@ -268,6 +305,25 @@ def main():
         if not (shapely.get_coordinates(line) == b).all(1).any(): b = (b[0] + (b[0] - v.x) / d * .5, b[1] + (b[1] - v.y) / d * .5)
         for x, y in ((v.x, v.y), b): coord0[len(coord0)] = (y / 111320, x / K)
         raw.append(((nm, lv), [len(coord0) - 2, len(coord0) - 1]))
+
+    # OSM streets: the parts within 40 m of the city and over 8 m from the city data's own piece of the street,
+    # joined to that piece when they end within 20 m of it
+    zone = shapely.transform(city, lambda c: c * [K, 111320]).buffer(40)
+    own = collections.defaultdict(list)
+    for (nm, _), ids in raw: own[nm].append([xy0(n) for n in ids])
+    for nm, ways in fetch_osm().items():
+        have = shapely.MultiLineString(own[nm])
+        for way in ways:
+            pts = [(lo * K, la * 111320) for la, lo in way]
+            mids = [shapely.Point((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(pts, pts[1:])]
+            keep = [zone.contains(m) and (have.is_empty or have.distance(m) > 8) for m in mids]
+            for kept, run in itertools.groupby(range(len(keep)), keep.__getitem__):
+                if not kept: continue
+                run = list(run); chain = pts[run[0]:run[-1] + 2]
+                for x, y in chain: coord0[len(coord0)] = (y / 111320, x / K)
+                raw.append(((nm, 0), list(range(len(coord0) - len(chain), len(coord0)))))
+                for v in map(shapely.Point, (chain[0], chain[-1])):
+                    if not have.is_empty and .01 < have.distance(v) < 20: extend(nm, 0, v, have)
 
     # the source often stops a street a few metres short of the one it meets (e.g. around small squares):
     # extend each dead end to the nearest other street within STUB_M, or to its JOIN street
@@ -305,12 +361,6 @@ def main():
     print(f"dropped {len(lost)} streets farther than {LINK_M} m from the network: {', '.join(lost)}", file=sys.stderr)
     edges = [e for e, c in zip(edges, net) if c == big]
 
-    old = load_js(OUT)
-    arr = list(zip(old["arr"], [max(rings, key=len) for rings in old["arrPoly"]]))
-    which_arr = lambda la, lo: next((k for k, (_, r) in enumerate(arr) if pt_in_ring(la, lo, r)), -1)
-    city = shapely.union_all([shapely.Polygon([(lo, la) for la, lo in r]).buffer(1e-5) for _, r in arr]).buffer(-1e-5)
-    city = shapely.union_all([shapely.Polygon(p.exterior) for p in shapely.get_parts(city)])   # fill slivers between arrondissements
-    border = [[[round(la, 5), round(lo, 5)] for lo, la in p.exterior.coords] for p in shapely.get_parts(city)]
 
     nidx, nodes, out, ground = {}, [], [], []
     path = lambda nds: [[round(la, 5), round(lo, 5)] for la, lo in dp_simplify([coord[n] for n in nds])]
